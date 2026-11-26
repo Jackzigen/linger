@@ -69,6 +69,7 @@ async function harness(
   const service = await startVoiceService({
     logger: { log } as unknown as JsonLogger,
     http: {
+      url: "http://127.0.0.1:4319",
       mount: (mounted: HttpRoute) => {
         route = mounted;
         return unmount;
@@ -448,5 +449,40 @@ describe("voice worker reconcile", () => {
     expect(of("live")).toHaveLength(2);
     expect(teamHub.calls).toBe(calls);
     expect(unmount).toHaveBeenCalledOnce();
+  });
+
+  it("starts asr and recorder workers when local_asr_enabled is true without SONIOX_API_KEY", async () => {
+    const { spawned, of, teamHub, service, shutdown, route } = await harness();
+    teamHub.keys = {
+      local_asr_enabled: true,
+      local_asr_url: "http://127.0.0.1:18771",
+    };
+    await service.reconcile();
+    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(of("asr")[0]!.spec.env).toMatchObject({
+      SONIOX_API_KEY: "",
+      XAI_API_KEY: "",
+      VOICE_LOCAL_ASR_ENABLED: "1",
+      VOICE_LOCAL_ASR_URL: "http://127.0.0.1:18771",
+      NODE_SERVICES_INTERNAL_URL: "http://127.0.0.1:4319",
+      NODE_SERVICES_INTERNAL_TOKEN: serviceCredential(
+        "node-services-internal",
+        environment,
+      ),
+    });
+    expect(of("recorder")[0]!.spec.env).toMatchObject({
+      SONIOX_API_KEY: "",
+      XAI_API_KEY: "",
+    });
+    expect(of("live")).toHaveLength(0);
+    const health = await route.fetch(new Request("http://x/voice/health"));
+    expect(await health.json()).toEqual({ workers: ["asr", "recorder"] });
+
+    // Turning off local_asr_enabled without Soniox drains both workers.
+    teamHub.keys = { local_asr_enabled: false };
+    await service.reconcile();
+    expect(of("asr")[0]!.child.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(of("recorder")[0]!.child.kill).toHaveBeenCalledWith("SIGTERM");
+    await shutdown();
   });
 });
