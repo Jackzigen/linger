@@ -3,6 +3,11 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
+import { createDictationSilenceTimer } from "@/features/voice-settings/dictation-silence-timer";
+import {
+  readVoiceSilenceTimeoutSeconds,
+  subscribeVoiceSettings,
+} from "@/features/voice-settings/voice-settings-queries";
 import {
   VoiceModeController,
   VoiceModeReopen,
@@ -124,6 +129,34 @@ export function runVoiceModeSession({
   let mode: "live" | "dictation" = modes.live ? "live" : "dictation";
   let arbiter: VoiceLiveArbiter | undefined;
   let connection: VoiceLiveConnection | undefined;
+  let lastStatus: VoiceModeState["status"] = "idle";
+  const settingsAbort = new AbortController();
+  const silenceTimer = createDictationSilenceTimer(() => {
+    if (mode === "dictation" && entered()) {
+      exitByVoice();
+    }
+  });
+  const syncSilenceTimer = () => {
+    silenceTimer.setActive(
+      mode === "dictation" && lastStatus === "listening" && entered(),
+    );
+  };
+  const unsubscribeVoiceSettings = subscribeVoiceSettings(
+    (publishedTenant, settings) => {
+      if (publishedTenant === tenantId) {
+        silenceTimer.setTimeoutSeconds(settings.silence_timeout_seconds);
+      }
+    },
+  );
+  void readVoiceSilenceTimeoutSeconds(
+    runtime.client,
+    tenantId,
+    settingsAbort.signal,
+  ).then((seconds) => {
+    if (!settingsAbort.signal.aborted) {
+      silenceTimer.setTimeoutSeconds(seconds);
+    }
+  });
   const prepare = (text: string, eventId: string) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text);
     const send = prepareMessage(text, eventId);
@@ -136,6 +169,7 @@ export function runVoiceModeSession({
     arbiter = undefined;
     connection = undefined;
     onLive(undefined);
+    syncSilenceTimer();
   };
   const acquireMicrophone = async () => {
     const control = hardware();
@@ -227,10 +261,25 @@ export function runVoiceModeSession({
         // The entry button is enabled only after this same policy has been
         // loaded, so the transport need not spend another startup RTT on it.
 
-        receive,
+        receive: (event) => {
+          if (
+            mode === "dictation" &&
+            (event.kind === "partial" ||
+              event.kind === "speech" ||
+              event.kind === "turn")
+          ) {
+            silenceTimer.noteActivity();
+          }
+          receive(event);
+        },
         fail,
         signal: abort.signal,
-        level: onLevel,
+        level: (nextLevel) => {
+          if (mode === "dictation" && nextLevel > 0) {
+            silenceTimer.noteActivity();
+          }
+          onLevel(nextLevel);
+        },
         microphone,
         deviceId: hardware()?.boundDevice?.deviceId,
         acquireMicrophone,
@@ -241,16 +290,22 @@ export function runVoiceModeSession({
   });
   setController(controller);
   const unsubscribe = controller.subscribe((next) => {
+    lastStatus = next.status;
+    syncSilenceTimer();
     onState(next);
     if (entered()) binding(roomId)?.onChange(present(next));
   });
   const depart = () => {
+    silenceTimer.dispose();
     void controller.pause();
     abortRef.current?.abort();
   };
   window.addEventListener("pagehide", depart);
   void controller.start();
   return () => {
+    settingsAbort.abort();
+    unsubscribeVoiceSettings();
+    silenceTimer.dispose();
     unsubscribe();
     window.removeEventListener("pagehide", depart);
     abortRef.current?.abort();

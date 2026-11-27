@@ -4,6 +4,14 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
+import {
+  createDictationSilenceTimer,
+  type DictationSilenceTimer,
+} from "@/features/voice-settings/dictation-silence-timer";
+import {
+  readVoiceSilenceTimeoutSeconds,
+  subscribeVoiceSettings,
+} from "@/features/voice-settings/voice-settings-queries";
 import { translate } from "@/i18n/language";
 
 import {
@@ -54,12 +62,49 @@ export function usePocketDictation({
   const controllerRef = useRef<VoiceModeController | undefined>(undefined);
   const abortRef = useRef<AbortController | undefined>(undefined);
   const startOnRenew = useRef(false);
+  const silenceTimerRef = useRef<DictationSilenceTimer | undefined>(undefined);
+  const stopRef = useRef<() => Promise<string>>(async () => "");
 
   useEffect(() => {
     if (!runtime || !roomId) return;
     // Warm what the first click would otherwise wait on.
     void import("livekit-client").catch(() => undefined);
   }, [roomId, runtime]);
+
+  useEffect(() => {
+    if (!runtime || !roomId) return;
+    const abort = new AbortController();
+    const timer = createDictationSilenceTimer(() => {
+      void stopRef.current();
+    });
+    silenceTimerRef.current = timer;
+    const unsubscribe = subscribeVoiceSettings((publishedTenant, settings) => {
+      if (publishedTenant === tenantId) {
+        timer.setTimeoutSeconds(settings.silence_timeout_seconds);
+      }
+    });
+    void readVoiceSilenceTimeoutSeconds(
+      runtime.client,
+      tenantId,
+      abort.signal,
+    ).then((seconds) => {
+      if (!abort.signal.aborted) timer.setTimeoutSeconds(seconds);
+    });
+    return () => {
+      abort.abort();
+      unsubscribe();
+      timer.dispose();
+      if (silenceTimerRef.current === timer) {
+        silenceTimerRef.current = undefined;
+      }
+    };
+  }, [roomId, runtime, tenantId]);
+
+  useEffect(() => {
+    silenceTimerRef.current?.setActive(
+      state.status === "listening" && !stopping,
+    );
+  }, [state.status, stopping]);
 
   // The next controller must be ready when the idle control becomes usable.
   // A passive renewal can otherwise cancel a start on the previous session.
@@ -73,10 +118,22 @@ export function usePocketDictation({
           client: runtime.client,
           events: runtime.voiceEvents,
           roomId,
-          receive,
+          receive: (event) => {
+            if (
+              event.kind === "partial" ||
+              event.kind === "speech" ||
+              event.kind === "turn"
+            ) {
+              silenceTimerRef.current?.noteActivity();
+            }
+            receive(event);
+          },
           fail,
           signal: abort.signal,
-          level: setLevel,
+          level: (nextLevel) => {
+            if (nextLevel > 0) silenceTimerRef.current?.noteActivity();
+            setLevel(nextLevel);
+          },
           microphone,
           deviceId: latest.current.hardware?.boundDevice?.deviceId,
           adoptDevice: (deviceId) =>
@@ -121,6 +178,27 @@ export function usePocketDictation({
     state.status === "listening" ||
     state.status === "closing";
 
+  async function stop() {
+    const controller = controllerRef.current;
+    if (!controller) return "";
+    silenceTimerRef.current?.setActive(false);
+    setStopping(true);
+    abortRef.current?.abort();
+    try {
+      await Promise.all([controller.pause(), controller.whenDeliverySettles()]);
+      return controller.getState().text;
+    } finally {
+      setLevel(0);
+      setStopping(false);
+      setState(idle);
+      setSessionKey((key) => key + 1);
+    }
+  }
+
+  useLayoutEffect(() => {
+    stopRef.current = stop;
+  });
+
   return {
     available: offered && Boolean(roomId),
     /** Starting asks for a Soniox key first. */
@@ -145,23 +223,6 @@ export function usePocketDictation({
       void controllerRef.current?.start();
     },
     /** Stops the microphone, drains trailing words, and returns what is left. */
-    async stop() {
-      const controller = controllerRef.current;
-      if (!controller) return "";
-      setStopping(true);
-      abortRef.current?.abort();
-      try {
-        await Promise.all([
-          controller.pause(),
-          controller.whenDeliverySettles(),
-        ]);
-        return controller.getState().text;
-      } finally {
-        setLevel(0);
-        setStopping(false);
-        setState(idle);
-        setSessionKey((key) => key + 1);
-      }
-    },
+    stop,
   };
 }

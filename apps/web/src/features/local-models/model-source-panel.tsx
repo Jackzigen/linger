@@ -224,18 +224,30 @@ function TerminateTasksDialog({
   );
 }
 
+/** UI-only tab union for Settings → Models; Agent LLM ModelSourceMode stays orthogonal. */
+export type ModelsPageTab = ModelSourceMode | "voice";
+
 /** The offered model sources as underline tabs; a dot marks the one in use. */
 export function ModelSourceTabs({
   active,
   onChange,
+  showVoiceTab = false,
   value,
+  voiceActive = false,
+  voiceLabel,
 }: {
   active: ModelSourceMode;
-  onChange: (mode: ModelSourceMode) => void;
-  value: ModelSourceMode;
+  onChange: (mode: ModelsPageTab) => void;
+  showVoiceTab?: boolean;
+  value: ModelsPageTab;
+  voiceActive?: boolean;
+  voiceLabel?: string;
 }) {
   const t = useT();
-  const indicatorKey = `${value}:${active}`;
+  const visibleTabs: readonly ModelsPageTab[] = showVoiceTab
+    ? [...modes, "voice"]
+    : modes;
+  const indicatorKey = `${value}:${active}:${voiceActive ? "1" : "0"}`;
   const { indicator, tabRef } = useTabIndicator(indicatorKey);
 
   function handleKeyDown(
@@ -245,8 +257,8 @@ export function ModelSourceTabs({
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
     const step = event.key === "ArrowRight" ? 1 : -1;
-    const nextIndex = (index + step + modes.length) % modes.length;
-    const nextMode = modes[nextIndex];
+    const nextIndex = (index + step + visibleTabs.length) % visibleTabs.length;
+    const nextMode = visibleTabs[nextIndex];
     if (!nextMode) return;
     onChange(nextMode);
     const tabs = event.currentTarget
@@ -262,7 +274,12 @@ export function ModelSourceTabs({
         className="relative -ml-3 inline-flex max-w-full self-start gap-1"
         role="tablist"
       >
-        {modes.map((mode, index) => {
+        {visibleTabs.map((mode, index) => {
+          const hasActiveDot = mode === "voice" ? voiceActive : mode === active;
+          const label =
+            mode === "voice"
+              ? (voiceLabel ?? "Voice")
+              : t(modelSourceModeLabels[mode]);
           const tab = (
             <button
               aria-selected={mode === value}
@@ -272,21 +289,21 @@ export function ModelSourceTabs({
               role="tab"
               type="button"
             >
-              {mode === active ? (
+              {hasActiveDot ? (
                 <span
                   aria-label={t(m.inUse)}
                   className="size-1.5 rounded-full bg-app-success"
                   role="img"
                 />
               ) : null}
-              {t(modelSourceModeLabels[mode])}
+              {label}
             </button>
           );
           return (
             <span
               className="inline-flex shrink-0"
               key={mode}
-              ref={tabRef(`${mode}:${active}`)}
+              ref={tabRef(`${mode}:${active}:${voiceActive ? "1" : "0"}`)}
             >
               {mode === "byok" ? (
                 <Hint placement="top" text={t(m.byokExplanation)}>
