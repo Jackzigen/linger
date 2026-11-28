@@ -26,21 +26,57 @@ export interface SystemProxy {
   /** Variables for the installer that starts the services. */
   readonly env: Record<string, string>;
   /** For the log only; never the address. */
-  readonly source: "environment" | "system" | "none" | "unavailable";
+  readonly source:
+    | "environment"
+    | "login shell"
+    | "system"
+    | "none"
+    | "unavailable";
+}
+
+/**
+ * The proxy URL in a proxy variable, when it names an HTTP proxy; the
+ * services' proxy support tunnels through HTTP proxies only.
+ */
+function proxyFromVariables(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  for (const name of ["HTTPS_PROXY", "https_proxy"]) {
+    const value = env[name]?.trim();
+    if (value) return value;
+  }
+  return undefined;
 }
 
 /**
  * The system proxy for the installer, as `LINGER_SYSTEM_HTTPS_PROXY`, which
  * passes it only to TeamHub and node-services. A proxy the person set in the
  * app's environment wins and is inherited as it is.
+ *
+ * From the Dock or Finder the app does not start in the login shell, so a
+ * proxy set in the shell profile (`~/.zshrc`) is in none of the app's
+ * variables; the login shell's environment, when given, is read next and
+ * its proxy is passed under the system proxy's name.
  */
 export async function systemProxy(
   env: NodeJS.ProcessEnv,
   resolveProxy: ((url: string) => Promise<string>) | undefined,
   timeoutMs = RESOLVE_TIMEOUT_MS,
+  loginEnv?: Promise<Readonly<Record<string, string>> | undefined>,
 ): Promise<SystemProxy> {
-  if (env.HTTPS_PROXY?.trim() || env.https_proxy?.trim())
-    return { env: {}, source: "environment" };
+  if (proxyFromVariables(env)) return { env: {}, source: "environment" };
+  if (loginEnv) {
+    // The login shell lookup has its own timeout and resolves to undefined
+    // when it fails; a rejection is still not a reason to skip the system.
+    const proxy = proxyFromVariables(
+      (await loginEnv.catch(() => undefined)) ?? {},
+    );
+    if (proxy)
+      return {
+        env: { [SYSTEM_PROXY_VARIABLE]: proxy },
+        source: "login shell",
+      };
+  }
   if (!resolveProxy) return { env: {}, source: "none" };
   const timeout = new AbortController();
   try {

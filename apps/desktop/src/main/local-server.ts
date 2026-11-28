@@ -462,6 +462,11 @@ export interface LocalServerOptions {
   // Chromium's proxy for a URL (session.resolveProxy); without it the
   // services get no system proxy.
   readonly resolveProxy?: (url: string) => Promise<string>;
+  // The login shell's environment, for a proxy set in the shell profile
+  // when the app was not started from a terminal.
+  readonly loginShellEnv?: Promise<
+    Readonly<Record<string, string>> | undefined
+  >;
   // How often the running server the window shows is checked, and how long
   // one that does not answer gets to come back by itself before a resume;
   // WATCH_MS and UNREACHABLE_GRACE_MS by default.
@@ -3872,7 +3877,12 @@ export class LocalServerModule implements Module {
   // pass it to TeamHub and node-services only. Logged without its address.
   async #systemProxyEnv(): Promise<Record<string, string>> {
     const startedAt = Date.now();
-    const proxy = await systemProxy(process.env, this.#options.resolveProxy);
+    const proxy = await systemProxy(
+      process.env,
+      this.#options.resolveProxy,
+      undefined,
+      this.#options.loginShellEnv,
+    );
     this.#ctx?.log.info("local_server.system_proxy", {
       source: proxy.source,
       ms: Date.now() - startedAt,
